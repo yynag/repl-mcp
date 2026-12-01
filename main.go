@@ -11,6 +11,8 @@ import (
 	mcpserver "github.com/mark3labs/mcp-go/server"
 )
 
+const stdioWorkerCount = 64
+
 func main() {
 	os.Exit(run())
 }
@@ -25,6 +27,7 @@ func run() int {
 	stopCleanup := context.AfterFunc(ctx, sessions.CloseAll)
 	defer stopCleanup()
 	stdio := mcpserver.NewStdioServer(NewMCPServer(sessions))
+	mcpserver.WithWorkerPoolSize(stdioWorkerCount)(stdio)
 	if err := stdio.Listen(ctx, os.Stdin, os.Stdout); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1

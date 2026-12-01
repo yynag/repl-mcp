@@ -10,44 +10,77 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/creack/pty"
 )
 
 const (
-	terminalCols = 120
-	terminalRows = 40
-	maxOutput    = 1 << 20
-	defaultRead  = 64 << 10
-	closeTimeout = 3 * time.Second
+	terminalCols       = 120
+	terminalRows       = 40
+	maxTerminalSize    = 65535
+	defaultOutput      = 1 << 20
+	minOutput          = 4 << 10
+	maxOutput          = 16 << 20
+	maxSessionDuration = 7 * 24 * time.Hour
+	defaultRead        = 64 << 10
+	maxRead            = 1 << 20
+	maxReadTimeout     = time.Minute
+	maxReadSettle      = 5 * time.Second
+	closeTimeout       = 3 * time.Second
 )
+
+// SessionConfig contains the effective settings for a new session.
+type SessionConfig struct {
+	Cols        int
+	Rows        int
+	Env         map[string]string
+	IdleTimeout time.Duration
+	Retention   time.Duration
+	OutputLimit int
+}
 
 // Session holds an interactive command and its recent output.
 type Session struct {
-	mu       sync.Mutex
-	writeMu  sync.Mutex
-	killOnce sync.Once
-	id       string
-	cmd      *exec.Cmd
-	terminal *os.File
-	output   []byte
-	base     int64
-	endedAt  time.Time
-	exitCode int
-	done     chan struct{}
-	killDone chan struct{}
+	mu          sync.Mutex
+	writeMu     sync.Mutex
+	cursorMu    sync.Mutex
+	killOnce    sync.Once
+	id          string
+	cmd         *exec.Cmd
+	terminal    *os.File
+	done        chan struct{}
+	killDone    chan struct{}
+	cols        int
+	rows        int
+	idleTimeout time.Duration
+	retention   time.Duration
+	outputLimit int
+	createdAt   time.Time
+	command     string
+	args        []string
+	cwd         string
 
 	// Protected by Session.mu.
-	lastActive time.Time
+	output       []byte
+	base         int64
+	endedAt      time.Time
+	exitCode     int
+	lastActive   time.Time
+	lastOutputAt time.Time
+	closed       bool
+	changed      chan struct{}
 
-	// Protected by SessionManager.mu.
-	closing bool
+	// Protected by cursorMu.
+	cursor int64
 }
 
 // SessionManager manages pseudo-terminal sessions within the current process.
@@ -57,7 +90,6 @@ type SessionManager struct {
 	sessions    map[string]*Session
 	idleTimeout time.Duration
 	retention   time.Duration
-	maxSessions int
 	stop        chan struct{}
 }
 
@@ -67,17 +99,49 @@ func NewSessionManager() *SessionManager {
 		sessions:    make(map[string]*Session),
 		idleTimeout: 30 * time.Minute,
 		retention:   10 * time.Minute,
-		maxSessions: 8,
 		stop:        make(chan struct{}),
 	}
 	go m.reapLoop()
 	return m
 }
 
+func (m *SessionManager) defaultConfig() SessionConfig {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return SessionConfig{
+		Cols:        terminalCols,
+		Rows:        terminalRows,
+		IdleTimeout: m.idleTimeout,
+		Retention:   m.retention,
+		OutputLimit: defaultOutput,
+	}
+}
+
 // Create starts the given program in a fixed-size pseudo-terminal.
-func (m *SessionManager) Create(command string, args []string, cwd string) (*Session, error) {
+func (m *SessionManager) Create(command string, args []string, cwd string, configs ...SessionConfig) (*Session, error) {
 	if strings.TrimSpace(command) == "" {
 		return nil, errors.New("command must not be empty")
+	}
+	var config SessionConfig
+	switch len(configs) {
+	case 0:
+		config = m.defaultConfig()
+	case 1:
+		config = configs[0]
+	default:
+		return nil, errors.New("at most one session config is allowed")
+	}
+	switch {
+	case config.Cols < 1 || config.Cols > maxTerminalSize:
+		return nil, fmt.Errorf("cols must be between 1 and %d", maxTerminalSize)
+	case config.Rows < 1 || config.Rows > maxTerminalSize:
+		return nil, fmt.Errorf("rows must be between 1 and %d", maxTerminalSize)
+	case config.IdleTimeout < 0 || config.IdleTimeout > maxSessionDuration:
+		return nil, fmt.Errorf("idle_timeout_seconds must be between 0 and %d", maxSessionDuration/time.Second)
+	case config.Retention < 0 || config.Retention > maxSessionDuration:
+		return nil, fmt.Errorf("retention_seconds must be between 0 and %d", maxSessionDuration/time.Second)
+	case config.OutputLimit < minOutput || config.OutputLimit > maxOutput:
+		return nil, fmt.Errorf("output_limit_bytes must be between %d and %d", minOutput, maxOutput)
 	}
 	m.startMu.Lock()
 	defer m.startMu.Unlock()
@@ -86,44 +150,95 @@ func (m *SessionManager) Create(command string, args []string, cwd string) (*Ses
 		return nil, errors.New("session manager is closed")
 	default:
 	}
-	m.mu.Lock()
-	count, limit := len(m.sessions), m.maxSessions
-	m.mu.Unlock()
-	if count >= limit {
-		return nil, fmt.Errorf("session limit reached (%d)", limit)
-	}
-	cmd := exec.Command(command, args...)
+	cmd := exec.Command(resolveCommand(command, cwd, config.Env), args...)
+	cmd.Args[0] = command
 	cmd.Dir = cwd
-	terminal, err := startTerminal(cmd)
+	cmd.Env = mergedEnvironment(config.Env)
+	terminal, err := startTerminal(cmd, uint16(config.Cols), uint16(config.Rows))
 	if err != nil {
 		return nil, fmt.Errorf("failed to start command in pseudo-terminal: %w", err)
 	}
+	now := time.Now()
 	s := &Session{
-		id:         newSessionID(),
-		cmd:        cmd,
-		terminal:   terminal,
-		exitCode:   -1,
-		done:       make(chan struct{}),
-		killDone:   make(chan struct{}),
-		lastActive: time.Now(),
+		id:          newSessionID(),
+		cmd:         cmd,
+		terminal:    terminal,
+		done:        make(chan struct{}),
+		killDone:    make(chan struct{}),
+		cols:        config.Cols,
+		rows:        config.Rows,
+		idleTimeout: config.IdleTimeout,
+		retention:   config.Retention,
+		outputLimit: config.OutputLimit,
+		createdAt:   now,
+		command:     command,
+		args:        append([]string{}, args...),
+		cwd:         cwd,
+		exitCode:    -1,
+		lastActive:  now,
+		changed:     make(chan struct{}),
 	}
 	m.mu.Lock()
 	m.sessions[s.id] = s
 	m.mu.Unlock()
 	outputDone := make(chan struct{})
 	go s.readOutput(outputDone)
-	go s.wait(outputDone)
+	go s.wait(m, outputDone)
 	return s, nil
 }
 
-func startTerminal(cmd *exec.Cmd) (*os.File, error) {
+func mergedEnvironment(overrides map[string]string) []string {
+	env := make(map[string]string)
+	for _, entry := range os.Environ() {
+		if key, value, ok := strings.Cut(entry, "="); ok {
+			env[key] = value
+		}
+	}
+	for key, value := range overrides {
+		env[key] = value
+	}
+	if _, ok := env["TERM"]; !ok {
+		env["TERM"] = "xterm-256color"
+	}
+	merged := make([]string, 0, len(env))
+	for key, value := range env {
+		merged = append(merged, key+"="+value)
+	}
+	sort.Strings(merged)
+	return merged
+}
+
+func resolveCommand(command, cwd string, env map[string]string) string {
+	path, ok := env["PATH"]
+	if !ok || strings.ContainsRune(command, filepath.Separator) {
+		return command
+	}
+	if path == "" {
+		path = "."
+	}
+	for _, dir := range filepath.SplitList(path) {
+		if !filepath.IsAbs(dir) {
+			dir = filepath.Join(cwd, dir)
+		}
+		candidate, err := filepath.Abs(filepath.Join(dir, command))
+		if err != nil {
+			continue
+		}
+		if info, err := os.Stat(candidate); err == nil && info.Mode().IsRegular() && info.Mode()&0o111 != 0 {
+			return candidate
+		}
+	}
+	return command
+}
+
+func startTerminal(cmd *exec.Cmd, cols, rows uint16) (*os.File, error) {
 	master, slave, err := pty.Open()
 	if err != nil {
 		return nil, err
 	}
 	defer master.Close()
 	defer slave.Close()
-	if err := pty.Setsize(master, &pty.Winsize{Cols: terminalCols, Rows: terminalRows}); err != nil {
+	if err := pty.Setsize(master, &pty.Winsize{Cols: cols, Rows: rows}); err != nil {
 		return nil, err
 	}
 	// NewFile must receive a descriptor already set to non-blocking mode so that
@@ -180,44 +295,150 @@ func (m *SessionManager) Write(id, input string) (int, error) {
 	return n, nil
 }
 
-// Read reads output from an absolute offset; when the offset falls in the
-// discarded range, reading starts at the beginning of the retained buffer.
-func (m *SessionManager) Read(id string, offset int64, limit int) (map[string]any, error) {
+// ReadOptions controls the starting offset, byte limit, and wait budget.
+type ReadOptions struct {
+	Offset    *int64
+	Limit     int
+	SinceLast bool
+	Timeout   time.Duration
+	Settle    time.Duration
+}
+
+// Read reads output from an absolute offset or the session's shared cursor.
+func (m *SessionManager) Read(ctx context.Context, id string, opts ReadOptions) (map[string]any, error) {
+	deadline := time.Now().Add(min(opts.Timeout, maxReadTimeout))
 	s, err := m.get(id)
 	if err != nil {
 		return nil, err
 	}
-	if offset < 0 {
+	var requested int64
+	useCursor := opts.SinceLast && opts.Offset == nil
+	if opts.Offset != nil {
+		requested = *opts.Offset
+	} else if useCursor {
+		if !s.cursorMu.TryLock() {
+			return nil, errors.New("another cursor read is in progress for this session")
+		}
+		defer s.cursorMu.Unlock()
+		requested = s.cursor
+	}
+	if requested < 0 {
 		return nil, errors.New("offset must not be negative")
 	}
-	if limit <= 0 || limit > defaultRead {
+	limit := min(opts.Limit, maxRead)
+	if limit <= 0 {
 		limit = defaultRead
 	}
+	settle := min(opts.Settle, maxReadSettle)
+
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	requested := offset
-	if offset < s.base {
-		offset = s.base
+	// An offset beyond the current end starts at the tail, even when waiting.
+	requested = min(requested, s.base+int64(len(s.output)))
+	for {
+		if err := ctx.Err(); err != nil {
+			s.mu.Unlock()
+			return nil, err
+		}
+		end := s.base + int64(len(s.output))
+		offset := max(requested, s.base)
+		available := s.output[int(offset-s.base):]
+		running := s.runningLocked()
+		wake := deadline
+		if quiet := s.lastOutputAt.Add(settle); len(available) > 0 && settle > 0 && quiet.Before(wake) {
+			wake = quiet
+		}
+		if !running || len(available) >= limit || (len(available) > 0 && settle <= 0) || !time.Now().Before(wake) {
+			chunk := available[:min(len(available), limit)]
+			if len(chunk) == limit && (len(available) > limit || running) {
+				chunk = trimPartialRune(chunk)
+			}
+			data := string(chunk)
+			if err := ctx.Err(); err != nil {
+				s.mu.Unlock()
+				return nil, err
+			}
+			next := offset + int64(len(data))
+			if len(data) > 0 {
+				s.lastActive = time.Now()
+			}
+			if useCursor {
+				s.cursor = next
+			}
+			result := map[string]any{
+				"session_id":    id,
+				"output":        data,
+				"next_offset":   next,
+				"base_offset":   s.base,
+				"truncated":     requested < s.base,
+				"running":       running,
+				"exit_code":     s.exitCode,
+				"pending_bytes": end - next,
+			}
+			s.mu.Unlock()
+			return result, nil
+		}
+		changed := s.changed
+		s.mu.Unlock()
+		timer := time.NewTimer(time.Until(wake))
+		select {
+		case <-changed:
+		case <-timer.C:
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		}
+		timer.Stop()
+		s.mu.Lock()
 	}
-	end := s.base + int64(len(s.output))
-	if offset > end {
-		offset = end
+}
+
+func trimPartialRune(chunk []byte) []byte {
+	for start := len(chunk) - 1; start >= max(0, len(chunk)-utf8.UTFMax); start-- {
+		if utf8.RuneStart(chunk[start]) {
+			// If the first rune does not fit, keep the bytes to make progress.
+			if start > 0 && !utf8.FullRune(chunk[start:]) {
+				return chunk[:start]
+			}
+			break
+		}
 	}
-	start := int(offset - s.base)
-	stop := min(start+limit, len(s.output))
-	data := string(s.output[start:stop])
-	if len(data) > 0 {
-		s.lastActive = time.Now()
+	return chunk
+}
+
+func (s *Session) runningLocked() bool {
+	return !s.closed && s.endedAt.IsZero()
+}
+
+// List returns session metadata in creation order, including retained exits.
+func (m *SessionManager) List() []map[string]any {
+	m.mu.Lock()
+	sessions := make([]*Session, 0, len(m.sessions))
+	for _, s := range m.sessions {
+		sessions = append(sessions, s)
 	}
-	return map[string]any{
-		"session_id":  id,
-		"output":      data,
-		"next_offset": offset + int64(len(data)),
-		"base_offset": s.base,
-		"truncated":   requested < s.base,
-		"running":     s.endedAt.IsZero(),
-		"exit_code":   s.exitCode,
-	}, nil
+	m.mu.Unlock()
+	sort.Slice(sessions, func(i, j int) bool {
+		return sessions[i].createdAt.Before(sessions[j].createdAt)
+	})
+	result := make([]map[string]any, 0, len(sessions))
+	for _, s := range sessions {
+		s.mu.Lock()
+		result = append(result, map[string]any{
+			"session_id":     s.id,
+			"command":        s.command,
+			"args":           append([]string{}, s.args...),
+			"cwd":            s.cwd,
+			"cols":           s.cols,
+			"rows":           s.rows,
+			"running":        s.runningLocked(),
+			"exit_code":      s.exitCode,
+			"created_at":     s.createdAt.Format(time.RFC3339),
+			"last_active":    s.lastActive.Format(time.RFC3339),
+			"buffered_bytes": len(s.output),
+		})
+		s.mu.Unlock()
+	}
+	return result
 }
 
 // Close terminates and removes the session.
@@ -225,7 +446,7 @@ func (m *SessionManager) Close(id string) error {
 	m.mu.Lock()
 	s := m.sessions[id]
 	if s != nil {
-		s.closing = true
+		s.markClosed()
 	}
 	m.mu.Unlock()
 	if s == nil {
@@ -235,11 +456,10 @@ func (m *SessionManager) Close(id string) error {
 }
 
 func (m *SessionManager) closeSession(s *Session) error {
+	s.markClosed()
 	defer func() {
 		m.mu.Lock()
-		if m.sessions[s.id] == s {
-			delete(m.sessions, s.id)
-		}
+		m.removeLocked(s)
 		m.mu.Unlock()
 	}()
 	select {
@@ -259,6 +479,30 @@ func (m *SessionManager) closeSession(s *Session) error {
 	}
 }
 
+func (m *SessionManager) removeLocked(s *Session) {
+	if m.sessions[s.id] == s {
+		delete(m.sessions, s.id)
+	}
+}
+
+func (s *Session) markClosed() {
+	s.mu.Lock()
+	s.markClosedLocked()
+	s.mu.Unlock()
+}
+
+func (s *Session) markClosedLocked() {
+	if !s.closed {
+		s.closed = true
+		s.notifyLocked()
+	}
+}
+
+func (s *Session) notifyLocked() {
+	close(s.changed)
+	s.changed = make(chan struct{})
+}
+
 // CloseAll closes and cleans up all sessions.
 func (m *SessionManager) CloseAll() {
 	m.startMu.Lock()
@@ -270,7 +514,7 @@ func (m *SessionManager) CloseAll() {
 	}
 	sessions := make([]*Session, 0, len(m.sessions))
 	for _, s := range m.sessions {
-		s.closing = true
+		s.markClosed()
 		sessions = append(sessions, s)
 	}
 	m.mu.Unlock()
@@ -279,7 +523,7 @@ func (m *SessionManager) CloseAll() {
 }
 
 func (m *SessionManager) reapLoop() {
-	ticker := time.NewTicker(time.Minute)
+	ticker := time.NewTicker(10 * time.Second)
 	defer ticker.Stop()
 	for {
 		select {
@@ -297,11 +541,12 @@ func (m *SessionManager) reap(now time.Time) {
 	for id, s := range m.sessions {
 		s.mu.Lock()
 		if !s.endedAt.IsZero() {
-			if now.Sub(s.endedAt) >= m.retention {
+			if now.Sub(s.endedAt) >= s.retention {
+				s.markClosedLocked()
 				delete(m.sessions, id)
 			}
-		} else if !s.closing && now.Sub(s.lastActive) >= m.idleTimeout {
-			s.closing = true
+		} else if !s.closed && s.idleTimeout > 0 && now.Sub(s.lastActive) >= s.idleTimeout {
+			s.markClosedLocked()
 			idle = append(idle, s)
 		}
 		s.mu.Unlock()
@@ -336,11 +581,12 @@ func (s *Session) readOutput(done chan<- struct{}) {
 		if n > 0 {
 			s.mu.Lock()
 			s.output = append(s.output, buffer[:n]...)
-			if len(s.output) > maxOutput {
-				drop := len(s.output) - maxOutput
+			if drop := len(s.output) - s.outputLimit; drop > 0 {
 				s.output = append(s.output[:0], s.output[drop:]...)
 				s.base += int64(drop)
 			}
+			s.lastOutputAt = time.Now()
+			s.notifyLocked()
 			s.mu.Unlock()
 		}
 		if err != nil {
@@ -349,7 +595,7 @@ func (s *Session) readOutput(done chan<- struct{}) {
 	}
 }
 
-func (s *Session) wait(outputDone <-chan struct{}) {
+func (s *Session) wait(m *SessionManager, outputDone <-chan struct{}) {
 	err := s.cmd.Wait()
 	<-s.kill()
 	// Drain the output produced before exit, but do not wait for processes that
@@ -357,8 +603,12 @@ func (s *Session) wait(outputDone <-chan struct{}) {
 	_ = s.terminal.SetReadDeadline(time.Now().Add(250 * time.Millisecond))
 	<-outputDone
 	_ = s.terminal.Close()
+	if s.retention == 0 {
+		// Keep the end transition and map removal atomic for manager lookups.
+		m.mu.Lock()
+		defer m.mu.Unlock()
+	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.endedAt = time.Now()
 	if err == nil {
 		s.exitCode = 0
@@ -369,6 +619,11 @@ func (s *Session) wait(outputDone <-chan struct{}) {
 		}
 	}
 	close(s.done)
+	s.notifyLocked()
+	s.mu.Unlock()
+	if s.retention == 0 {
+		m.removeLocked(s)
+	}
 }
 
 func (s *Session) kill() <-chan struct{} {
